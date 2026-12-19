@@ -4,8 +4,8 @@ A priority-based, multithreaded job scheduler in Java 17 using only the JDK (zer
 
 ## Features
 
-- **Priority-Based Execution**: Backed by a `PriorityBlockingQueue` and fixed-size `ThreadPoolExecutor` (higher priority first, FIFO tie-breaking via `AtomicLong`).
-- **Retries with Exponential Backoff**: Configurable `RetryPolicy` (`maxAttempts`, `initialDelay`, `backoffMultiplier`, `maxDelay`).
+- **Priority-Based Execution & Aging**: Backed by a `PriorityBlockingQueue` and fixed-size `ThreadPoolExecutor` (higher priority first, FIFO tie-breaking via `AtomicLong`), with optional priority aging (`Scheduler(poolSize, agingInterval)`) to prevent starvation.
+- **Timer-Driven Retries with Exponential Backoff & Jitter**: Configurable `RetryPolicy` (`maxAttempts`, `initialDelay`, `backoffMultiplier`, `maxDelay`, `jitterFactor`). Backoff delays are scheduled via `ScheduledExecutorService` so worker threads are never blocked by `Thread.sleep()`.
 - **Job Dependencies & Cycle Detection**: `DependencyGraph` tracks dependencies, rejects cycles using Kahn's topological sort, and cascades cancellations when a parent job fails or is cancelled.
 - **Cron & Recurring Jobs**: `CronExpression` (5-field `java.time` parser supporting `*`, ranges, steps, lists) with `scheduleCron`, `scheduleAtFixedRate`, and `scheduleWithFixedDelay`.
 - **Cancellation & Timeouts**: `cancelJob(String)` interrupts in-flight workers and cancels downstream dependents; per-job `Duration timeout` interrupts slow attempts with `TimeoutException`.

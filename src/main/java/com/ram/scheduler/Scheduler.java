@@ -30,6 +30,7 @@ public class Scheduler implements AutoCloseable {
     private final AtomicLong sequenceGenerator = new AtomicLong(0);
     private final DependencyGraph dependencyGraph = new DependencyGraph();
     private final SchedulerMetrics metrics = new SchedulerMetrics();
+    private final long agingIntervalNanos;
     // ConcurrentHashMap allows lock-free lookups/removals of pending dependent jobs across worker threads.
     private final ConcurrentHashMap<String, PendingJob<?>> pendingJobs = new ConcurrentHashMap<>();
     // ConcurrentHashMap tracks submitted/running jobs so cancelJob() can interrupt in-flight workers.
@@ -38,14 +39,29 @@ public class Scheduler implements AutoCloseable {
     private volatile boolean shutdown = false;
 
     /**
-     * Creates a scheduler with a fixed thread pool of the given size.
+     * Creates a scheduler with a fixed thread pool of the given size and strict priority ordering.
      *
      * @param poolSize number of worker threads (must be &gt;= 1)
      */
     public Scheduler(int poolSize) {
+        this(poolSize, null);
+    }
+
+    /**
+     * Creates a scheduler with a fixed thread pool and optional priority aging to prevent starvation.
+     *
+     * @param poolSize      number of worker threads (must be &gt;= 1)
+     * @param agingInterval optional interval after which a waiting job's effective priority
+     *                      increases by 1 (null disables aging)
+     */
+    public Scheduler(int poolSize, Duration agingInterval) {
         if (poolSize < 1) {
             throw new IllegalArgumentException("poolSize must be >= 1");
         }
+        if (agingInterval != null && (agingInterval.isNegative() || agingInterval.isZero())) {
+            throw new IllegalArgumentException("agingInterval must be positive");
+        }
+        this.agingIntervalNanos = agingInterval != null ? agingInterval.toNanos() : 0L;
         this.executor = new ThreadPoolExecutor(
                 poolSize,
                 poolSize,
@@ -131,17 +147,24 @@ public class Scheduler implements AutoCloseable {
     }
 
     private <T> void enqueueJob(Job<T> job, CompletableFuture<JobResult<T>> future, ActiveJob<T> active) {
+        enqueueAttempt(job, future, active, 1, System.nanoTime());
+    }
+
+    private <T> void enqueueAttempt(
+            Job<T> job,
+            CompletableFuture<JobResult<T>> future,
+            ActiveJob<T> active,
+            int attempt,
+            long submittedNanos) {
         long seq = sequenceGenerator.getAndIncrement();
         try {
-            executor.execute(new PrioritizedTask(job.getPriority(), seq, () -> {
-            RetryPolicy policy = job.getRetryPolicy();
-            int maxAttempts = policy.getMaxAttempts();
-            Throwable lastError = null;
-            long startNanos = System.nanoTime();
-            metrics.recordStarted();
+            executor.execute(new PrioritizedTask(job.getPriority(), seq, submittedNanos, agingIntervalNanos, () -> {
+                RetryPolicy policy = job.getRetryPolicy();
+                int maxAttempts = policy.getMaxAttempts();
+                long startNanos = System.nanoTime();
+                metrics.recordStarted();
 
-            try {
-                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                try {
                     if (active.cancelled.get() || Thread.currentThread().isInterrupted() || future.isCancelled()) {
                         activeJobs.remove(job.getId());
                         if (future.complete(JobResult.cancelled(attempt - 1))) {
@@ -170,11 +193,11 @@ public class Scheduler implements AutoCloseable {
                             metrics.recordSucceeded();
                         }
                         onJobSucceeded(job.getId());
-                        return;
                     } catch (Throwable t) {
+                        Throwable error;
                         if (timedOut.get()) {
                             Thread.interrupted(); // clear interrupt flag triggered by timeout
-                            lastError = new TimeoutException("Job " + job.getId() + " timed out after " + job.getTimeout().get());
+                            error = new TimeoutException("Job " + job.getId() + " timed out after " + job.getTimeout().get());
                         } else if (active.cancelled.get() || future.isCancelled()) {
                             activeJobs.remove(job.getId());
                             if (future.complete(JobResult.cancelled(attempt))) {
@@ -183,24 +206,40 @@ public class Scheduler implements AutoCloseable {
                             onJobCancelled(job.getId());
                             return;
                         } else {
-                            lastError = t;
+                            error = t;
                         }
+
                         if (attempt < maxAttempts) {
                             metrics.recordRetry();
                             long delayMillis = policy.computeDelayMillis(attempt);
-                            if (delayMillis > 0) {
-                                try {
-                                    Thread.sleep(delayMillis);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    activeJobs.remove(job.getId());
-                                    if (future.complete(JobResult.cancelled(attempt))) {
-                                        metrics.recordCancelled();
+                            if (delayMillis <= 0L) {
+                                enqueueAttempt(job, future, active, attempt + 1, submittedNanos);
+                            } else if (!shutdown && !active.cancelled.get()) {
+                                // Timer-driven retry: free the worker thread during backoff.
+                                scheduledExecutor.schedule(() -> {
+                                    if (!shutdown && !active.cancelled.get() && !future.isCancelled()) {
+                                        enqueueAttempt(job, future, active, attempt + 1, submittedNanos);
+                                    } else {
+                                        activeJobs.remove(job.getId());
+                                        if (future.complete(JobResult.cancelled(attempt))) {
+                                            metrics.recordCancelled();
+                                        }
+                                        onJobCancelled(job.getId());
                                     }
-                                    onJobCancelled(job.getId());
-                                    return;
+                                }, delayMillis, TimeUnit.MILLISECONDS);
+                            } else {
+                                activeJobs.remove(job.getId());
+                                if (future.complete(JobResult.cancelled(attempt))) {
+                                    metrics.recordCancelled();
                                 }
+                                onJobCancelled(job.getId());
                             }
+                        } else {
+                            activeJobs.remove(job.getId());
+                            if (future.complete(JobResult.failed(error, maxAttempts))) {
+                                metrics.recordFailed();
+                            }
+                            onJobFailed(job.getId());
                         }
                     } finally {
                         active.runningThread.set(null);
@@ -208,19 +247,13 @@ public class Scheduler implements AutoCloseable {
                             timeoutTask.cancel(false);
                         }
                     }
+                } finally {
+                    metrics.recordFinishedExecution(System.nanoTime() - startNanos);
                 }
-                activeJobs.remove(job.getId());
-                if (future.complete(JobResult.failed(lastError, maxAttempts))) {
-                    metrics.recordFailed();
-                }
-                onJobFailed(job.getId());
-            } finally {
-                metrics.recordFinishedExecution(System.nanoTime() - startNanos);
-            }
-        }));
+            }));
         } catch (RejectedExecutionException rejected) {
             activeJobs.remove(job.getId());
-            if (future.complete(JobResult.cancelled(0))) {
+            if (future.complete(JobResult.cancelled(attempt - 1))) {
                 metrics.recordCancelled();
             }
             onJobCancelled(job.getId());
@@ -471,17 +504,34 @@ public class Scheduler implements AutoCloseable {
 
     /**
      * Comparable wrapper for {@link PriorityBlockingQueue} ordering:
-     * higher priority first, then FIFO by sequence number.
+     * higher effective priority first (with optional aging), then FIFO by sequence number.
      */
     private static final class PrioritizedTask implements Runnable, Comparable<PrioritizedTask> {
-        private final int priority;
+        private final int basePriority;
         private final long sequenceNumber;
+        private final long submittedNanos;
+        private final long agingIntervalNanos;
         private final Runnable delegate;
 
-        private PrioritizedTask(int priority, long sequenceNumber, Runnable delegate) {
-            this.priority = priority;
+        private PrioritizedTask(
+                int basePriority,
+                long sequenceNumber,
+                long submittedNanos,
+                long agingIntervalNanos,
+                Runnable delegate) {
+            this.basePriority = basePriority;
             this.sequenceNumber = sequenceNumber;
+            this.submittedNanos = submittedNanos;
+            this.agingIntervalNanos = agingIntervalNanos;
             this.delegate = delegate;
+        }
+
+        private long effectivePriority(long nowNanos) {
+            if (agingIntervalNanos <= 0L) {
+                return basePriority;
+            }
+            long waitNanos = Math.max(0L, nowNanos - submittedNanos);
+            return basePriority + (waitNanos / agingIntervalNanos);
         }
 
         @Override
@@ -491,7 +541,8 @@ public class Scheduler implements AutoCloseable {
 
         @Override
         public int compareTo(PrioritizedTask other) {
-            int byPriority = Integer.compare(other.priority, this.priority);
+            long now = System.nanoTime();
+            int byPriority = Long.compare(other.effectivePriority(now), this.effectivePriority(now));
             if (byPriority != 0) {
                 return byPriority;
             }
