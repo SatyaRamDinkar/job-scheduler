@@ -9,7 +9,8 @@ A priority-based, multithreaded job scheduler in Java 17 using only the JDK (zer
 - **Job Dependencies & Cycle Detection**: `DependencyGraph` tracks dependencies, rejects cycles using Kahn's topological sort, and cascades cancellations when a parent job fails or is cancelled.
 - **Cron & Recurring Jobs**: `CronExpression` (5-field `java.time` parser supporting `*`, ranges, steps, lists) with `scheduleCron`, `scheduleAtFixedRate`, and `scheduleWithFixedDelay`.
 - **Cancellation & Timeouts**: `cancelJob(String)` interrupts in-flight workers and cancels downstream dependents; per-job `Duration timeout` interrupts slow attempts with `TimeoutException`.
-- **Observability**: `SchedulerMetrics` tracks submitted, succeeded, failed, cancelled, retried, active counts, and average execution latency using `LongAdder` and `AtomicLong`.
+- **Observability & Listeners**: `SchedulerMetrics` tracks submitted, succeeded, failed, cancelled, retried, active counts, and average execution latency using `LongAdder` and `AtomicLong`; `JobListener` provides lifecycle hooks.
+- **Dead-Letter Queue (DLQ) & Memory Pruning**: `DeadLetterQueue` captures permanently failed jobs for inspection or `replayDeadLetter(jobId)`; `DependencyGraph.pruneCompleted(jobId)` evicts terminal nodes to bound memory.
 - **Clean Shutdown**: `shutdown()` drains queued work; `shutdownNow()` halts active workers and cancels pending/queued futures so callers never hang.
 
 ## Concurrency Design
@@ -19,10 +20,12 @@ A priority-based, multithreaded job scheduler in Java 17 using only the JDK (zer
 - **`ConcurrentHashMap`**: Used for `pendingJobs` and `activeJobs` to allow lock-free lookups and removals by worker threads.
 - **`volatile boolean shutdown`**: Provides visibility of shutdown state across threads without locking on every `submit()`.
 
-## Build & Test
+## Build, Test & Run Demo
 
 ```bash
 mvn test
+mvn compile
+java -cp target/classes com.ram.scheduler.Main
 ```
 
 ## Quick Example

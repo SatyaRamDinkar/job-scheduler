@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -30,6 +31,9 @@ public class Scheduler implements AutoCloseable {
     private final AtomicLong sequenceGenerator = new AtomicLong(0);
     private final DependencyGraph dependencyGraph = new DependencyGraph();
     private final SchedulerMetrics metrics = new SchedulerMetrics();
+    private final DeadLetterQueue deadLetterQueue = new DeadLetterQueue(1000);
+    // CopyOnWriteArrayList allows safe concurrent iteration by worker threads while listeners are registered.
+    private final CopyOnWriteArrayList<JobListener> listeners = new CopyOnWriteArrayList<>();
     private final long agingIntervalNanos;
     // ConcurrentHashMap allows lock-free lookups/removals of pending dependent jobs across worker threads.
     private final ConcurrentHashMap<String, PendingJob<?>> pendingJobs = new ConcurrentHashMap<>();
@@ -89,11 +93,13 @@ public class Scheduler implements AutoCloseable {
         CompletableFuture<JobResult<T>> future = new CompletableFuture<>();
         dependencyGraph.addJob(job.getId(), job.getDependencyIds());
         metrics.recordSubmitted();
+        notifySubmitted(job.getId());
 
         if (dependencyGraph.hasFailedDependency(job.getId())) {
             dependencyGraph.markCancelled(job.getId());
             if (future.complete(JobResult.cancelled(0))) {
                 metrics.recordCancelled();
+                notifyCancelled(job.getId());
             }
             return future;
         }
@@ -169,11 +175,13 @@ public class Scheduler implements AutoCloseable {
                         activeJobs.remove(job.getId());
                         if (future.complete(JobResult.cancelled(attempt - 1))) {
                             metrics.recordCancelled();
+                            notifyCancelled(job.getId());
                         }
                         onJobCancelled(job.getId());
                         return;
                     }
 
+                    notifyStarted(job.getId(), attempt);
                     AtomicBoolean timedOut = new AtomicBoolean(false);
                     ScheduledFuture<?> timeoutTask = null;
                     active.runningThread.set(Thread.currentThread());
@@ -189,8 +197,10 @@ public class Scheduler implements AutoCloseable {
                     try {
                         T result = job.getTask().call();
                         activeJobs.remove(job.getId());
-                        if (future.complete(JobResult.success(result, attempt))) {
+                        JobResult<T> jobResult = JobResult.success(result, attempt);
+                        if (future.complete(jobResult)) {
                             metrics.recordSucceeded();
+                            notifySucceeded(job.getId(), jobResult);
                         }
                         onJobSucceeded(job.getId());
                     } catch (Throwable t) {
@@ -202,6 +212,7 @@ public class Scheduler implements AutoCloseable {
                             activeJobs.remove(job.getId());
                             if (future.complete(JobResult.cancelled(attempt))) {
                                 metrics.recordCancelled();
+                                notifyCancelled(job.getId());
                             }
                             onJobCancelled(job.getId());
                             return;
@@ -212,6 +223,7 @@ public class Scheduler implements AutoCloseable {
                         if (attempt < maxAttempts) {
                             metrics.recordRetry();
                             long delayMillis = policy.computeDelayMillis(attempt);
+                            notifyRetry(job.getId(), attempt, delayMillis, error);
                             if (delayMillis <= 0L) {
                                 enqueueAttempt(job, future, active, attempt + 1, submittedNanos);
                             } else if (!shutdown && !active.cancelled.get()) {
@@ -223,6 +235,7 @@ public class Scheduler implements AutoCloseable {
                                         activeJobs.remove(job.getId());
                                         if (future.complete(JobResult.cancelled(attempt))) {
                                             metrics.recordCancelled();
+                                            notifyCancelled(job.getId());
                                         }
                                         onJobCancelled(job.getId());
                                     }
@@ -231,13 +244,17 @@ public class Scheduler implements AutoCloseable {
                                 activeJobs.remove(job.getId());
                                 if (future.complete(JobResult.cancelled(attempt))) {
                                     metrics.recordCancelled();
+                                    notifyCancelled(job.getId());
                                 }
                                 onJobCancelled(job.getId());
                             }
                         } else {
                             activeJobs.remove(job.getId());
-                            if (future.complete(JobResult.failed(error, maxAttempts))) {
+                            JobResult<T> failedResult = JobResult.failed(error, maxAttempts);
+                            if (future.complete(failedResult)) {
                                 metrics.recordFailed();
+                                deadLetterQueue.record(job, failedResult);
+                                notifyFailed(job.getId(), failedResult);
                             }
                             onJobFailed(job.getId());
                         }
@@ -420,6 +437,76 @@ public class Scheduler implements AutoCloseable {
         }, delayMillis, TimeUnit.MILLISECONDS);
 
         currentSchedule.set(sf);
+    }
+
+    /**
+     * Registers a {@link JobListener} to receive lifecycle events.
+     *
+     * @param listener the listener to add
+     */
+    public void addListener(JobListener listener) {
+        Objects.requireNonNull(listener, "listener must not be null");
+        listeners.add(listener);
+    }
+
+    /**
+     * Returns the {@link DeadLetterQueue} holding permanently failed jobs.
+     *
+     * @return dead-letter queue
+     */
+    public DeadLetterQueue getDeadLetterQueue() {
+        return deadLetterQueue;
+    }
+
+    /**
+     * Replays a failed job from the {@link DeadLetterQueue} by removing it from the DLQ,
+     * pruning its old terminal state from {@link DependencyGraph}, and re-submitting it.
+     *
+     * @param jobId the failed job ID to replay
+     * @return a {@link Future} for the replayed execution
+     * @throws IllegalArgumentException if {@code jobId} is not in the DLQ
+     */
+    public Future<? extends JobResult<?>> replayDeadLetter(String jobId) {
+        DeadLetterQueue.DeadLetterEntry<?> entry = deadLetterQueue.remove(jobId)
+                .orElseThrow(() -> new IllegalArgumentException("Job not found in DeadLetterQueue: " + jobId));
+        dependencyGraph.pruneCompleted(jobId);
+        return submit(entry.getJob());
+    }
+
+    private void notifySubmitted(String jobId) {
+        for (JobListener l : listeners) {
+            try { l.onSubmitted(jobId); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void notifyStarted(String jobId, int attempt) {
+        for (JobListener l : listeners) {
+            try { l.onStarted(jobId, attempt); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void notifyRetry(String jobId, int attempt, long delayMillis, Throwable error) {
+        for (JobListener l : listeners) {
+            try { l.onRetry(jobId, attempt, delayMillis, error); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void notifySucceeded(String jobId, JobResult<?> result) {
+        for (JobListener l : listeners) {
+            try { l.onSucceeded(jobId, result); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void notifyFailed(String jobId, JobResult<?> result) {
+        for (JobListener l : listeners) {
+            try { l.onFailed(jobId, result); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void notifyCancelled(String jobId) {
+        for (JobListener l : listeners) {
+            try { l.onCancelled(jobId); } catch (Throwable ignored) {}
+        }
     }
 
     /**

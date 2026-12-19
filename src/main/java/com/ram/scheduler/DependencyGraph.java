@@ -156,6 +156,51 @@ public class DependencyGraph {
     }
 
     /**
+     * Evicts a terminal job ({@code SUCCEEDED}, {@code FAILED}, or {@code CANCELLED})
+     * from internal maps if it has no remaining {@code PENDING} dependents, preventing
+     * unbounded memory growth in long-running schedulers.
+     *
+     * @param jobId the job ID to prune
+     * @return {@code true} if the job was pruned, {@code false} otherwise
+     */
+    public synchronized boolean pruneCompleted(String jobId) {
+        NodeState state = states.get(jobId);
+        if (state == null || state == NodeState.PENDING) {
+            return false;
+        }
+        Set<String> children = dependents.getOrDefault(jobId, Set.of());
+        for (String child : children) {
+            if (states.get(child) == NodeState.PENDING) {
+                return false;
+            }
+        }
+        states.remove(jobId);
+        List<String> deps = dependencies.remove(jobId);
+        if (deps != null) {
+            for (String dep : deps) {
+                Set<String> set = dependents.get(dep);
+                if (set != null) {
+                    set.remove(jobId);
+                    if (set.isEmpty()) {
+                        dependents.remove(dep);
+                    }
+                }
+            }
+        }
+        dependents.remove(jobId);
+        return true;
+    }
+
+    /**
+     * Returns the number of jobs currently tracked in the dependency graph.
+     *
+     * @return tracked job count
+     */
+    public synchronized int size() {
+        return states.size();
+    }
+
+    /**
      * Computes a topological ordering of all registered jobs using Kahn's algorithm.
      *
      * @return list of job IDs in valid execution order
