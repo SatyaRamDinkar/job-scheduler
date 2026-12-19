@@ -276,12 +276,11 @@ public class Scheduler implements AutoCloseable {
                         } else {
                             activeJobs.remove(job.getId());
                             JobResult<T> failedResult = JobResult.failed(error, maxAttempts);
-                            if (future.complete(failedResult)) {
-                                metrics.recordFailed();
-                                deadLetterQueue.record(job, failedResult);
-                                notifyFailed(job.getId(), failedResult);
-                            }
+                            metrics.recordFailed();
+                            deadLetterQueue.record(job, failedResult);
+                            notifyFailed(job.getId(), failedResult);
                             onJobFailed(job.getId());
+                            future.complete(failedResult);
                         }
                     } finally {
                         active.runningThread.set(null);

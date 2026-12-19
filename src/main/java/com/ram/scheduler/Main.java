@@ -14,7 +14,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class Main {
 
     public static void main(String[] args) throws Exception {
-        try (Scheduler scheduler = new Scheduler(4, Duration.ofMillis(100))) {
+        System.out.println("====================================================");
+        System.out.println("   Concurrent Job Scheduler - Local Demo Runner     ");
+        System.out.println("====================================================");
+
+        try (Scheduler scheduler = new Scheduler(4, Duration.ofMillis(100), DispatchMode.STRICT_PRIORITY, true)) {
             scheduler.addListener(new JobListener() {
                 @Override
                 public void onStarted(String jobId, int attempt) {
@@ -58,9 +62,11 @@ public final class Main {
             heartbeat.cancel(false);
 
             SchedulerMetrics m = scheduler.getMetrics();
-            System.out.printf("Metrics -> submitted=%d, succeeded=%d, failed=%d, cancelled=%d, retried=%d, avgLatency=%.2f ms%n",
+            System.out.println("----------------------------------------------------");
+            System.out.printf("Metrics: submitted=%d | succeeded=%d | failed=%d | cancelled=%d | retried=%d | avgLatency=%.2f ms%n",
                     m.getSubmittedCount(), m.getSucceededCount(), m.getFailedCount(),
                     m.getCancelledCount(), m.getRetriedCount(), m.getAverageLatencyMillis());
+            System.out.println("====================================================");
         }
     }
 }
