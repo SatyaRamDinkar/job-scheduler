@@ -56,7 +56,7 @@ public class DependencyGraph {
             dependents.computeIfAbsent(dep, k -> new HashSet<>()).add(jobId);
         }
 
-        if (hasCycle()) {
+        if (hasCycleFrom(jobId)) {
             // Roll back tentative additions so the graph remains valid.
             dependencies.remove(jobId);
             states.remove(jobId);
@@ -248,13 +248,24 @@ public class DependencyGraph {
         return order;
     }
 
-    private boolean hasCycle() {
-        try {
-            topologicalOrder();
-            return false;
-        } catch (IllegalStateException e) {
-            return true;
+    private boolean hasCycleFrom(String startNode) {
+        // Incremental cycle detection: a cycle involving startNode exists iff startNode
+        // is reachable from itself by following dependency edges.
+        Set<String> visited = new HashSet<>();
+        Queue<String> queue = new ArrayDeque<>(dependencies.getOrDefault(startNode, List.of()));
+        while (!queue.isEmpty()) {
+            String current = queue.poll();
+            if (current.equals(startNode)) {
+                return true;
+            }
+            if (visited.add(current)) {
+                List<String> nextDeps = dependencies.get(current);
+                if (nextDeps != null) {
+                    queue.addAll(nextDeps);
+                }
+            }
         }
+        return false;
     }
 
     private List<String> collectPendingDependents(String rootId) {

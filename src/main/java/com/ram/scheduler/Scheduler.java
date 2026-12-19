@@ -4,11 +4,13 @@ import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.Future;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -35,6 +37,7 @@ public class Scheduler implements AutoCloseable {
     // CopyOnWriteArrayList allows safe concurrent iteration by worker threads while listeners are registered.
     private final CopyOnWriteArrayList<JobListener> listeners = new CopyOnWriteArrayList<>();
     private final long agingIntervalNanos;
+    private final boolean autoPrune;
     // ConcurrentHashMap allows lock-free lookups/removals of pending dependent jobs across worker threads.
     private final ConcurrentHashMap<String, PendingJob<?>> pendingJobs = new ConcurrentHashMap<>();
     // ConcurrentHashMap tracks submitted/running jobs so cancelJob() can interrupt in-flight workers.
@@ -48,7 +51,7 @@ public class Scheduler implements AutoCloseable {
      * @param poolSize number of worker threads (must be &gt;= 1)
      */
     public Scheduler(int poolSize) {
-        this(poolSize, null);
+        this(poolSize, null, DispatchMode.STRICT_PRIORITY, false);
     }
 
     /**
@@ -59,20 +62,43 @@ public class Scheduler implements AutoCloseable {
      *                      increases by 1 (null disables aging)
      */
     public Scheduler(int poolSize, Duration agingInterval) {
+        this(poolSize, agingInterval, DispatchMode.STRICT_PRIORITY, false);
+    }
+
+    /**
+     * Creates a scheduler with full control over dispatch strategy, priority aging, and auto-pruning.
+     *
+     * @param poolSize      number of worker threads (must be &gt;= 1)
+     * @param agingInterval optional aging interval (null disables aging)
+     * @param dispatchMode  queue/executor dispatch strategy
+     * @param autoPrune     if {@code true}, automatically prunes completed jobs from {@link DependencyGraph}
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public Scheduler(int poolSize, Duration agingInterval, DispatchMode dispatchMode, boolean autoPrune) {
         if (poolSize < 1) {
             throw new IllegalArgumentException("poolSize must be >= 1");
         }
         if (agingInterval != null && (agingInterval.isNegative() || agingInterval.isZero())) {
             throw new IllegalArgumentException("agingInterval must be positive");
         }
+        Objects.requireNonNull(dispatchMode, "dispatchMode must not be null");
         this.agingIntervalNanos = agingInterval != null ? agingInterval.toNanos() : 0L;
-        this.executor = new ThreadPoolExecutor(
-                poolSize,
-                poolSize,
-                0L,
-                TimeUnit.MILLISECONDS,
-                new PriorityBlockingQueue<>()
-        );
+        this.autoPrune = autoPrune;
+
+        if (dispatchMode == DispatchMode.WORK_STEALING) {
+            this.executor = new ForkJoinPool(poolSize);
+        } else {
+            BlockingQueue<Runnable> queue = (dispatchMode == DispatchMode.MULTI_QUEUE)
+                    ? (BlockingQueue) new MultiQueue<PrioritizedTask>(Math.max(2, poolSize))
+                    : new PriorityBlockingQueue<>();
+            this.executor = new ThreadPoolExecutor(
+                    poolSize,
+                    poolSize,
+                    0L,
+                    TimeUnit.MILLISECONDS,
+                    queue
+            );
+        }
         this.scheduledExecutor = Executors.newSingleThreadScheduledExecutor();
     }
 
@@ -198,11 +224,10 @@ public class Scheduler implements AutoCloseable {
                         T result = job.getTask().call();
                         activeJobs.remove(job.getId());
                         JobResult<T> jobResult = JobResult.success(result, attempt);
-                        if (future.complete(jobResult)) {
-                            metrics.recordSucceeded();
-                            notifySucceeded(job.getId(), jobResult);
-                        }
+                        metrics.recordSucceeded();
+                        notifySucceeded(job.getId(), jobResult);
                         onJobSucceeded(job.getId());
+                        future.complete(jobResult);
                     } catch (Throwable t) {
                         Throwable error;
                         if (timedOut.get()) {
@@ -285,16 +310,31 @@ public class Scheduler implements AutoCloseable {
                 enqueuePending(pending);
             }
         }
+        if (autoPrune) {
+            dependencyGraph.pruneCompleted(jobId);
+        }
     }
 
     private void onJobFailed(String jobId) {
         List<String> cancelledIds = dependencyGraph.markFailed(jobId);
         cancelPendingDependents(cancelledIds);
+        if (autoPrune) {
+            for (String id : cancelledIds) {
+                dependencyGraph.pruneCompleted(id);
+            }
+            dependencyGraph.pruneCompleted(jobId);
+        }
     }
 
     private void onJobCancelled(String jobId) {
         List<String> cancelledIds = dependencyGraph.markCancelled(jobId);
         cancelPendingDependents(cancelledIds);
+        if (autoPrune) {
+            for (String id : cancelledIds) {
+                dependencyGraph.pruneCompleted(id);
+            }
+            dependencyGraph.pruneCompleted(jobId);
+        }
     }
 
     private void cancelPendingDependents(List<String> cancelledIds) {
