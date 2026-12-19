@@ -1,0 +1,501 @@
+package com.ram.scheduler;
+
+import java.time.Duration;
+import java.time.ZonedDateTime;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Priority-based, multithreaded job scheduler backed by a {@link PriorityBlockingQueue},
+ * a fixed-size {@link ThreadPoolExecutor}, and a {@link DependencyGraph}.
+ */
+public class Scheduler implements AutoCloseable {
+    private final ExecutorService executor;
+    private final ScheduledExecutorService scheduledExecutor;
+    private final AtomicLong sequenceGenerator = new AtomicLong(0);
+    private final DependencyGraph dependencyGraph = new DependencyGraph();
+    private final SchedulerMetrics metrics = new SchedulerMetrics();
+    // ConcurrentHashMap allows lock-free lookups/removals of pending dependent jobs across worker threads.
+    private final ConcurrentHashMap<String, PendingJob<?>> pendingJobs = new ConcurrentHashMap<>();
+    // ConcurrentHashMap tracks submitted/running jobs so cancelJob() can interrupt in-flight workers.
+    private final ConcurrentHashMap<String, ActiveJob<?>> activeJobs = new ConcurrentHashMap<>();
+    // volatile ensures visibility of shutdown state across threads without locking on every submit.
+    private volatile boolean shutdown = false;
+
+    /**
+     * Creates a scheduler with a fixed thread pool of the given size.
+     *
+     * @param poolSize number of worker threads (must be &gt;= 1)
+     */
+    public Scheduler(int poolSize) {
+        if (poolSize < 1) {
+            throw new IllegalArgumentException("poolSize must be >= 1");
+        }
+        this.executor = new ThreadPoolExecutor(
+                poolSize,
+                poolSize,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new PriorityBlockingQueue<>()
+        );
+        this.scheduledExecutor = Executors.newSingleThreadScheduledExecutor();
+    }
+
+    /**
+     * Submits a job for asynchronous execution and returns a {@link Future}
+     * yielding its {@link JobResult}.
+     *
+     * @param job the job to execute
+     * @param <T> the job's output type
+     * @return a future representing the pending {@link JobResult}
+     */
+    public <T> Future<JobResult<T>> submit(Job<T> job) {
+        Objects.requireNonNull(job, "job must not be null");
+        if (shutdown) {
+            throw new IllegalStateException("Scheduler has been shut down");
+        }
+
+        CompletableFuture<JobResult<T>> future = new CompletableFuture<>();
+        dependencyGraph.addJob(job.getId(), job.getDependencyIds());
+        metrics.recordSubmitted();
+
+        if (dependencyGraph.hasFailedDependency(job.getId())) {
+            dependencyGraph.markCancelled(job.getId());
+            if (future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+            return future;
+        }
+
+        if (dependencyGraph.isReady(job.getId())) {
+            ActiveJob<T> active = new ActiveJob<>(future);
+            activeJobs.put(job.getId(), active);
+            enqueueJob(job, future, active);
+        } else {
+            ActiveJob<T> active = new ActiveJob<>(future);
+            activeJobs.put(job.getId(), active);
+            pendingJobs.put(job.getId(), new PendingJob<>(job, future, active));
+        }
+        return future;
+    }
+
+    /**
+     * Cancels a pending or currently running job by ID, interrupts its worker thread
+     * if running, updates {@link DependencyGraph}, and cancels all downstream dependents.
+     *
+     * @param jobId the ID of the job to cancel
+     * @return {@code true} if the job was found and cancelled, {@code false} otherwise
+     */
+    public boolean cancelJob(String jobId) {
+        Objects.requireNonNull(jobId, "jobId must not be null");
+        PendingJob<?> pending = pendingJobs.remove(jobId);
+        ActiveJob<?> active = activeJobs.remove(jobId);
+        if (pending == null && active == null) {
+            return false;
+        }
+        if (active != null) {
+            active.cancelled.set(true);
+            Thread worker = active.runningThread.get();
+            if (worker != null) {
+                worker.interrupt();
+            }
+            if (active.future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+        } else {
+            if (pending.future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+        }
+        onJobCancelled(jobId);
+        return true;
+    }
+
+    private <T> void enqueueJob(Job<T> job, CompletableFuture<JobResult<T>> future) {
+        enqueueJob(job, future, new ActiveJob<>(future));
+    }
+
+    private <T> void enqueueJob(Job<T> job, CompletableFuture<JobResult<T>> future, ActiveJob<T> active) {
+        long seq = sequenceGenerator.getAndIncrement();
+        try {
+            executor.execute(new PrioritizedTask(job.getPriority(), seq, () -> {
+            RetryPolicy policy = job.getRetryPolicy();
+            int maxAttempts = policy.getMaxAttempts();
+            Throwable lastError = null;
+            long startNanos = System.nanoTime();
+            metrics.recordStarted();
+
+            try {
+                for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+                    if (active.cancelled.get() || Thread.currentThread().isInterrupted() || future.isCancelled()) {
+                        activeJobs.remove(job.getId());
+                        if (future.complete(JobResult.cancelled(attempt - 1))) {
+                            metrics.recordCancelled();
+                        }
+                        onJobCancelled(job.getId());
+                        return;
+                    }
+
+                    AtomicBoolean timedOut = new AtomicBoolean(false);
+                    ScheduledFuture<?> timeoutTask = null;
+                    active.runningThread.set(Thread.currentThread());
+                    if (job.getTimeout().isPresent() && !shutdown) {
+                        Duration timeout = job.getTimeout().get();
+                        Thread worker = Thread.currentThread();
+                        timeoutTask = scheduledExecutor.schedule(() -> {
+                            timedOut.set(true);
+                            worker.interrupt();
+                        }, timeout.toMillis(), TimeUnit.MILLISECONDS);
+                    }
+
+                    try {
+                        T result = job.getTask().call();
+                        activeJobs.remove(job.getId());
+                        if (future.complete(JobResult.success(result, attempt))) {
+                            metrics.recordSucceeded();
+                        }
+                        onJobSucceeded(job.getId());
+                        return;
+                    } catch (Throwable t) {
+                        if (timedOut.get()) {
+                            Thread.interrupted(); // clear interrupt flag triggered by timeout
+                            lastError = new TimeoutException("Job " + job.getId() + " timed out after " + job.getTimeout().get());
+                        } else if (active.cancelled.get() || future.isCancelled()) {
+                            activeJobs.remove(job.getId());
+                            if (future.complete(JobResult.cancelled(attempt))) {
+                                metrics.recordCancelled();
+                            }
+                            onJobCancelled(job.getId());
+                            return;
+                        } else {
+                            lastError = t;
+                        }
+                        if (attempt < maxAttempts) {
+                            metrics.recordRetry();
+                            long delayMillis = policy.computeDelayMillis(attempt);
+                            if (delayMillis > 0) {
+                                try {
+                                    Thread.sleep(delayMillis);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    activeJobs.remove(job.getId());
+                                    if (future.complete(JobResult.cancelled(attempt))) {
+                                        metrics.recordCancelled();
+                                    }
+                                    onJobCancelled(job.getId());
+                                    return;
+                                }
+                            }
+                        }
+                    } finally {
+                        active.runningThread.set(null);
+                        if (timeoutTask != null) {
+                            timeoutTask.cancel(false);
+                        }
+                    }
+                }
+                activeJobs.remove(job.getId());
+                if (future.complete(JobResult.failed(lastError, maxAttempts))) {
+                    metrics.recordFailed();
+                }
+                onJobFailed(job.getId());
+            } finally {
+                metrics.recordFinishedExecution(System.nanoTime() - startNanos);
+            }
+        }));
+        } catch (RejectedExecutionException rejected) {
+            activeJobs.remove(job.getId());
+            if (future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+            onJobCancelled(job.getId());
+        }
+    }
+
+    private void onJobSucceeded(String jobId) {
+        List<String> readyIds = dependencyGraph.markSucceeded(jobId);
+        for (String readyId : readyIds) {
+            PendingJob<?> pending = pendingJobs.remove(readyId);
+            if (pending != null) {
+                enqueuePending(pending);
+            }
+        }
+    }
+
+    private void onJobFailed(String jobId) {
+        List<String> cancelledIds = dependencyGraph.markFailed(jobId);
+        cancelPendingDependents(cancelledIds);
+    }
+
+    private void onJobCancelled(String jobId) {
+        List<String> cancelledIds = dependencyGraph.markCancelled(jobId);
+        cancelPendingDependents(cancelledIds);
+    }
+
+    private void cancelPendingDependents(List<String> cancelledIds) {
+        for (String id : cancelledIds) {
+            activeJobs.remove(id);
+            PendingJob<?> pending = pendingJobs.remove(id);
+            if (pending != null && pending.future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+        }
+    }
+
+    private <T> void enqueuePending(PendingJob<T> pending) {
+        enqueueJob(pending.job, pending.future, pending.active);
+    }
+
+    private static final class PendingJob<T> {
+        private final Job<T> job;
+        private final CompletableFuture<JobResult<T>> future;
+        private final ActiveJob<T> active;
+
+        private PendingJob(Job<T> job, CompletableFuture<JobResult<T>> future, ActiveJob<T> active) {
+            this.job = job;
+            this.future = future;
+            this.active = active;
+        }
+    }
+
+    private static final class ActiveJob<T> {
+        private final CompletableFuture<JobResult<T>> future;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        private final AtomicReference<Thread> runningThread = new AtomicReference<>();
+
+        private ActiveJob(CompletableFuture<JobResult<T>> future) {
+            this.future = future;
+        }
+    }
+
+    /**
+     * Schedules a recurring job to run at a fixed rate, dispatching each execution
+     * to the priority worker pool.
+     *
+     * @param job          the job to execute periodically
+     * @param initialDelay time to delay first execution
+     * @param period       period between successive executions
+     * @param unit         time unit of {@code initialDelay} and {@code period}
+     * @param <T>          the job's output type
+     * @return a {@link ScheduledFuture} representing pending completion of the recurring task
+     */
+    public <T> ScheduledFuture<?> scheduleAtFixedRate(Job<T> job, long initialDelay, long period, TimeUnit unit) {
+        Objects.requireNonNull(job, "job must not be null");
+        Objects.requireNonNull(unit, "unit must not be null");
+        if (shutdown) {
+            throw new IllegalStateException("Scheduler has been shut down");
+        }
+        return scheduledExecutor.scheduleAtFixedRate(() -> {
+            if (!shutdown) {
+                enqueueJob(job, new CompletableFuture<>());
+            }
+        }, initialDelay, period, unit);
+    }
+
+    /**
+     * Schedules a recurring job to run with a fixed delay between the termination
+     * of one dispatch and the commencement of the next.
+     *
+     * @param job          the job to execute periodically
+     * @param initialDelay time to delay first execution
+     * @param delay        delay between the termination of one execution and the next
+     * @param unit         time unit of {@code initialDelay} and {@code delay}
+     * @param <T>          the job's output type
+     * @return a {@link ScheduledFuture} representing pending completion of the recurring task
+     */
+    public <T> ScheduledFuture<?> scheduleWithFixedDelay(Job<T> job, long initialDelay, long delay, TimeUnit unit) {
+        Objects.requireNonNull(job, "job must not be null");
+        Objects.requireNonNull(unit, "unit must not be null");
+        if (shutdown) {
+            throw new IllegalStateException("Scheduler has been shut down");
+        }
+        return scheduledExecutor.scheduleWithFixedDelay(() -> {
+            if (!shutdown) {
+                enqueueJob(job, new CompletableFuture<>());
+            }
+        }, initialDelay, delay, unit);
+    }
+
+    /**
+     * Schedules a recurring job according to a {@link CronExpression}, dynamically
+     * computing each next firing time and dispatching executions to the priority worker pool.
+     *
+     * @param job  the job to execute on the cron schedule
+     * @param cron the parsed cron expression
+     * @param <T>  the job's output type
+     * @return a {@link Future} that can be cancelled to stop future cron executions
+     */
+    public <T> Future<Void> scheduleCron(Job<T> job, CronExpression cron) {
+        Objects.requireNonNull(job, "job must not be null");
+        Objects.requireNonNull(cron, "cron must not be null");
+        if (shutdown) {
+            throw new IllegalStateException("Scheduler has been shut down");
+        }
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicReference<ScheduledFuture<?>> currentSchedule = new AtomicReference<>();
+        CompletableFuture<Void> handle = new CompletableFuture<>() {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                cancelled.set(true);
+                ScheduledFuture<?> sf = currentSchedule.get();
+                if (sf != null) {
+                    sf.cancel(mayInterruptIfRunning);
+                }
+                return super.cancel(mayInterruptIfRunning);
+            }
+        };
+
+        scheduleNextCron(job, cron, cancelled, currentSchedule, handle);
+        return handle;
+    }
+
+    private <T> void scheduleNextCron(
+            Job<T> job,
+            CronExpression cron,
+            AtomicBoolean cancelled,
+            AtomicReference<ScheduledFuture<?>> currentSchedule,
+            CompletableFuture<Void> handle) {
+        if (shutdown || cancelled.get() || handle.isCancelled()) {
+            return;
+        }
+        ZonedDateTime now = ZonedDateTime.now();
+        ZonedDateTime next = cron.nextExecution(now);
+        long delayMillis = Math.max(0L, Duration.between(now, next).toMillis());
+
+        ScheduledFuture<?> sf = scheduledExecutor.schedule(() -> {
+            if (shutdown || cancelled.get() || handle.isCancelled()) {
+                return;
+            }
+            enqueueJob(job, new CompletableFuture<>());
+            scheduleNextCron(job, cron, cancelled, currentSchedule, handle);
+        }, delayMillis, TimeUnit.MILLISECONDS);
+
+        currentSchedule.set(sf);
+    }
+
+    /**
+     * Returns the {@link SchedulerMetrics} instance tracking execution counts and latency.
+     *
+     * @return scheduler metrics
+     */
+    public SchedulerMetrics getMetrics() {
+        return metrics;
+    }
+
+    /**
+     * Initiates an orderly shutdown in which previously submitted jobs are executed,
+     * but no new jobs will be accepted.
+     */
+    public void shutdown() {
+        shutdown = true;
+        scheduledExecutor.shutdown();
+        executor.shutdown();
+    }
+
+    /**
+     * Immediately halts all actively executing tasks, cancels all pending and queued jobs
+     * so their {@link Future}s complete with {@link JobStatus#CANCELLED}, and shuts down
+     * both executors.
+     */
+    public void shutdownNow() {
+        shutdown = true;
+        scheduledExecutor.shutdownNow();
+        executor.shutdownNow();
+
+        for (String id : pendingJobs.keySet()) {
+            PendingJob<?> pending = pendingJobs.remove(id);
+            if (pending != null && pending.future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+        }
+        for (String id : activeJobs.keySet()) {
+            ActiveJob<?> active = activeJobs.remove(id);
+            if (active != null && active.future.complete(JobResult.cancelled(0))) {
+                metrics.recordCancelled();
+            }
+        }
+    }
+
+    /**
+     * Blocks until all jobs have completed execution after a shutdown request,
+     * or the timeout occurs, or the current thread is interrupted.
+     *
+     * @param timeout the maximum time to wait
+     * @param unit    the time unit of the timeout argument
+     * @return {@code true} if the scheduler terminated, {@code false} if the timeout elapsed
+     * @throws InterruptedException if interrupted while waiting
+     */
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        long nanos = unit.toNanos(timeout);
+        long deadline = System.nanoTime() + nanos;
+        if (!scheduledExecutor.awaitTermination(nanos, TimeUnit.NANOSECONDS)) {
+            return false;
+        }
+        long remaining = Math.max(0L, deadline - System.nanoTime());
+        return executor.awaitTermination(remaining, TimeUnit.NANOSECONDS);
+    }
+
+    /**
+     * Shuts down the scheduler cleanly and waits briefly for termination.
+     */
+    @Override
+    public void close() {
+        shutdown();
+        try {
+            if (!awaitTermination(5, TimeUnit.SECONDS)) {
+                scheduledExecutor.shutdownNow();
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            scheduledExecutor.shutdownNow();
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Comparable wrapper for {@link PriorityBlockingQueue} ordering:
+     * higher priority first, then FIFO by sequence number.
+     */
+    private static final class PrioritizedTask implements Runnable, Comparable<PrioritizedTask> {
+        private final int priority;
+        private final long sequenceNumber;
+        private final Runnable delegate;
+
+        private PrioritizedTask(int priority, long sequenceNumber, Runnable delegate) {
+            this.priority = priority;
+            this.sequenceNumber = sequenceNumber;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void run() {
+            delegate.run();
+        }
+
+        @Override
+        public int compareTo(PrioritizedTask other) {
+            int byPriority = Integer.compare(other.priority, this.priority);
+            if (byPriority != 0) {
+                return byPriority;
+            }
+            return Long.compare(this.sequenceNumber, other.sequenceNumber);
+        }
+    }
+}

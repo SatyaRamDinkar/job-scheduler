@@ -1,0 +1,42 @@
+# Concurrent Job Scheduler (`job-scheduler`)
+
+A priority-based, multithreaded job scheduler in Java 17 using only the JDK (zero external runtime dependencies, JUnit 5 for tests).
+
+## Features
+
+- **Priority-Based Execution**: Backed by a `PriorityBlockingQueue` and fixed-size `ThreadPoolExecutor` (higher priority first, FIFO tie-breaking via `AtomicLong`).
+- **Retries with Exponential Backoff**: Configurable `RetryPolicy` (`maxAttempts`, `initialDelay`, `backoffMultiplier`, `maxDelay`).
+- **Job Dependencies & Cycle Detection**: `DependencyGraph` tracks dependencies, rejects cycles using Kahn's topological sort, and cascades cancellations when a parent job fails or is cancelled.
+- **Cron & Recurring Jobs**: `CronExpression` (5-field `java.time` parser supporting `*`, ranges, steps, lists) with `scheduleCron`, `scheduleAtFixedRate`, and `scheduleWithFixedDelay`.
+- **Cancellation & Timeouts**: `cancelJob(String)` interrupts in-flight workers and cancels downstream dependents; per-job `Duration timeout` interrupts slow attempts with `TimeoutException`.
+- **Observability**: `SchedulerMetrics` tracks submitted, succeeded, failed, cancelled, retried, active counts, and average execution latency using `LongAdder` and `AtomicLong`.
+- **Clean Shutdown**: `shutdown()` drains queued work; `shutdownNow()` halts active workers and cancels pending/queued futures so callers never hang.
+
+## Concurrency Design
+
+- **`PriorityBlockingQueue` + `AtomicLong`**: Lock-free sequence numbers break priority ties in FIFO order.
+- **`synchronized` `DependencyGraph`**: Ensures atomic cycle detection, edge updates, and state transitions across concurrent submissions and completions.
+- **`ConcurrentHashMap`**: Used for `pendingJobs` and `activeJobs` to allow lock-free lookups and removals by worker threads.
+- **`volatile boolean shutdown`**: Provides visibility of shutdown state across threads without locking on every `submit()`.
+
+## Build & Test
+
+```bash
+mvn test
+```
+
+## Quick Example
+
+```java
+try (Scheduler scheduler = new Scheduler(4)) {
+    RetryPolicy retry = new RetryPolicy(3, Duration.ofMillis(50), 2.0, Duration.ofSeconds(1));
+
+    Job<String> fetch = new Job<>("fetch", 10, () -> "data", retry, List.of(), Duration.ofSeconds(5));
+    Job<String> process = new Job<>("process", 5, () -> "processed", RetryPolicy.noRetry(), List.of("fetch"));
+
+    Future<JobResult<String>> f1 = scheduler.submit(fetch);
+    Future<JobResult<String>> f2 = scheduler.submit(process);
+
+    System.out.println(f2.get().getStatus()); // SUCCESS
+}
+```
