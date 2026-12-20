@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Concurrent Job Scheduler | Java 17</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: #131a2e;
+      --surface-2: #1b2440;
+      --border: #2a3558;
+      --text: #e6ecff;
+      --muted: #9aa7cc;
+      --accent: #6366f1;
+      --accent-2: #22d3ee;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top right, #172142, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    .container { max-width: 1120px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 1rem; padding-bottom: 2rem; border-bottom: 1px solid var(--border);
+    }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+    .badge {
+      font-size: 0.75rem; font-weight: 600; padding: 0.25rem 0.65rem;
+      border-radius: 999px; background: var(--surface-2); border: 1px solid var(--border);
+      color: var(--accent-2);
+    }
+    h1 { font-size: 2rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); max-width: 680px; margin-top: 0.4rem; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 0.4rem;
+      padding: 0.6rem 1.1rem; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--accent); color: #fff; font-weight: 600; font-size: 0.9rem;
+      cursor: pointer; text-decoration: none; transition: transform 0.12s, opacity 0.15s;
+    }
+    .btn:hover { opacity: 0.92; transform: translateY(-1px); }
+    .btn-secondary { background: var(--surface-2); color: var(--text); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 1rem; margin-top: 1.75rem; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 1.25rem; box-shadow: 0 10px 25px rgba(0,0,0,0.25);
+    }
+    .card h3 { font-size: 1rem; margin-bottom: 0.4rem; color: var(--accent-2); }
+    .card p { font-size: 0.88rem; color: var(--muted); }
+    .section-title { font-size: 1.35rem; margin: 2.5rem 0 1rem; display: flex; align-items: center; gap: 0.5rem; }
+    .sim-layout { display: grid; grid-template-columns: 340px 1fr; gap: 1.25rem; }
+    @media (max-width: 860px) { .sim-layout { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin: 0.75rem 0 0.25rem; }
+    input, select {
+      width: 100%; padding: 0.55rem 0.75rem; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      font-size: 0.9rem;
+    }
+    .metrics-bar {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.75rem; margin-bottom: 1rem;
+    }
+    .metric {
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 0.75rem; text-align: center;
+    }
+    .metric .val { font-size: 1.4rem; font-weight: 700; }
+    .metric .lbl { font-size: 0.75rem; color: var(--muted); }
+    .job-list { display: flex; flex-direction: column; gap: 0.6rem; max-height: 360px; overflow-y: auto; }
+    .job-item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 0.7rem 0.9rem; border-radius: 8px; background: var(--bg);
+      border: 1px solid var(--border); font-size: 0.88rem;
+    }
+    .pill {
+      font-size: 0.72rem; font-weight: 700; padding: 0.2rem 0.55rem; border-radius: 999px;
+      text-transform: uppercase;
+    }
+    .pill.QUEUED { background: rgba(99,102,241,0.2); color: #a5b4fc; }
+    .pill.RUNNING { background: rgba(34,211,238,0.2); color: #67e8f9; }
+    .pill.SUCCESS { background: rgba(16,185,129,0.2); color: #6ee7b7; }
+    .pill.FAILED { background: rgba(239,68,68,0.2); color: #fca5a5; }
+    .pill.RETRYING { background: rgba(245,158,11,0.2); color: #fcd34d; }
+    pre {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+      padding: 1rem; overflow-x: auto; font-size: 0.85rem; color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Concurrent Job Scheduler</h1>
+        <p class="subtitle">
+          Priority-based, multithreaded job scheduler in Java 17 (JDK-only) with incremental DAG cycle detection,
+          MultiQueue &amp; Work-Stealing dispatch, timer-driven retries with jitter, cron scheduling, and lock-free metrics.
+        </p>
+        <div class="badge-row">
+          <span class="badge">Java 17</span>
+          <span class="badge">Zero Runtime Dependencies</span>
+          <span class="badge">35 JUnit 5 Tests Passing</span>
+          <span class="badge">Research-Backed Concurrency</span>
+        </div>
+      </div>
+      <div style="display:flex; gap:0.6rem;">
+        <a class="btn" href="https://github.com/SatyaRamDinkar/job-scheduler" target="_blank" rel="noopener">View on GitHub</a>
+      </div>
+    </header>
+
+    <div class="grid">
+      <div class="card">
+        <h3>3 Dispatch Modes</h3>
+        <p><code>STRICT_PRIORITY</code> with aging, <code>MULTI_QUEUE</code> (power-of-two-choices), and <code>WORK_STEALING</code> via <code>ForkJoinPool</code>.</p>
+      </div>
+      <div class="card">
+        <h3>Incremental DAG</h3>
+        <p>Reachability-based cycle detection (Haeupler 2011), cascading failure cancellation, and automatic terminal-node pruning.</p>
+      </div>
+      <div class="card">
+        <h3>Timer-Driven Retries</h3>
+        <p>Exponential backoff with configurable jitter scheduled on <code>ScheduledExecutorService</code>—never blocking worker threads.</p>
+      </div>
+      <div class="card">
+        <h3>Observability &amp; DLQ</h3>
+        <p><code>LongAdder</code>/<code>AtomicLong</code> metrics, exception-isolated <code>JobListener</code> hooks, and <code>DeadLetterQueue</code> replay.</p>
+      </div>
+    </div>
+
+    <h2 class="section-title">Interactive Scheduler Simulator</h2>
+    <div class="sim-layout">
+      <div class="card">
+        <h3>Submit a Job</h3>
+        <label for="jobId">Job ID</label>
+        <input id="jobId" value="fetch-orders" />
+        <label for="priority">Priority (higher runs first)</label>
+        <input id="priority" type="number" value="10" min="1" max="100" />
+        <label for="depId">Depends On (optional Job ID)</label>
+        <input id="depId" placeholder="e.g. auth-token" />
+        <label for="failMode">Behavior</label>
+        <select id="failMode">
+          <option value="ok">Succeed normally</option>
+          <option value="retry">Fail once, then succeed (Retry)</option>
+          <option value="fail">Fail permanently (DLQ)</option>
+        </select>
+        <div style="display:flex; gap:0.5rem; margin-top:1rem;">
+          <button class="btn" onclick="submitSimJob()">Submit Job</button>
+          <button class="btn btn-secondary" onclick="loadSampleDag()">Load Sample DAG</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="metrics-bar">
+          <div class="metric"><div class="val" id="mSub">0</div><div class="lbl">Submitted</div></div>
+          <div class="metric"><div class="val" id="mSuc" style="color:var(--success)">0</div><div class="lbl">Succeeded</div></div>
+          <div class="metric"><div class="val" id="mRet" style="color:var(--warn)">0</div><div class="lbl">Retried</div></div>
+          <div class="metric"><div class="val" id="mFail" style="color:var(--danger)">0</div><div class="lbl">Failed (DLQ)</div></div>
+        </div>
+        <div class="job-list" id="jobList">
+          <p style="color:var(--muted); font-size:0.88rem;">Submit a job or click <strong>Load Sample DAG</strong> to watch priority &amp; dependency execution.</p>
+        </div>
+      </div>
+    </div>
+
+    <h2 class="section-title">Quick Start (Java 17)</h2>
+    <pre><code>try (Scheduler scheduler = new Scheduler(4, Duration.ofMillis(100), DispatchMode.MULTI_QUEUE, true)) {
+    RetryPolicy retry = new RetryPolicy(3, Duration.ofMillis(50), 2.0, Duration.ofSeconds(1), 0.2);
+
+    Job&lt;String&gt; fetch = new Job&lt;&gt;("fetch", 10, () -&gt; "raw-data", retry, List.of(), Duration.ofSeconds(5));
+    Job&lt;String&gt; process = new Job&lt;&gt;("process", 5, () -&gt; "clean-data", RetryPolicy.noRetry(), List.of("fetch"));
+
+    scheduler.submit(fetch);
+    JobResult&lt;String&gt; result = scheduler.submit(process).get();
+    System.out.println(result.getStatus()); // SUCCESS
+}</code></pre>
+  </div>
+
+  <script>
+    const jobs = [];
+    const metrics = { sub: 0, suc: 0, ret: 0, fail: 0 };
+    let counter = 1;
+
+    function render() {
+      document.getElementById('mSub').textContent = metrics.sub;
+      document.getElementById('mSuc').textContent = metrics.suc;
+      document.getElementById('mRet').textContent = metrics.ret;
+      document.getElementById('mFail').textContent = metrics.fail;
+
+      const list = document.getElementById('jobList');
+      list.innerHTML = jobs.map(j => `
+        <div class="job-item">
+          <div>
+            <strong>${j.id}</strong>
+            <span style="color:var(--muted); font-size:0.8rem;"> (priority ${j.priority}${j.dep ? ', after ' + j.dep : ''})</span>
+          </div>
+          <span class="pill ${j.status}">${j.status}</span>
+        </div>
+      `).join('');
+    }
+
+    function submitSimJob(custom) {
+      const id = custom?.id || document.getElementById('jobId').value.trim() || `job-${counter++}`;
+      const priority = custom?.priority ?? (parseInt(document.getElementById('priority').value, 10) || 1);
+      const dep = custom?.dep ?? document.getElementById('depId').value.trim();
+      const mode = custom?.mode || document.getElementById('failMode').value;
+
+      const job = { id, priority, dep, mode, status: 'QUEUED' };
+      jobs.unshift(job);
+      metrics.sub++;
+      render();
+
+      const waitForDep = () => {
+        if (dep) {
+          const parent = jobs.find(x => x.id === dep);
+          if (parent && parent.status !== 'SUCCESS') {
+            if (parent.status === 'FAILED') {
+              job.status = 'FAILED';
+              metrics.fail++;
+              render();
+              return;
+            }
+            setTimeout(waitForDep, 150);
+            return;
+          }
+        }
+        job.status = 'RUNNING';
+        render();
+        setTimeout(() => {
+          if (mode === 'retry') {
+            job.status = 'RETRYING';
+            metrics.ret++;
+            render();
+            setTimeout(() => {
+              job.status = 'SUCCESS';
+              metrics.suc++;
+              render();
+            }, 500);
+          } else if (mode === 'fail') {
+            job.status = 'FAILED';
+            metrics.fail++;
+            render();
+          } else {
+            job.status = 'SUCCESS';
+            metrics.suc++;
+            render();
+          }
+        }, Math.max(250, 700 - priority * 5));
+      };
+      setTimeout(waitForDep, 100);
+    }
+
+    function loadSampleDag() {
+      const suffix = counter++;
+      const auth = `auth-${suffix}`;
+      const fetch = `fetch-${suffix}`;
+      const agg = `aggregate-${suffix}`;
+      submitSimJob({ id: auth, priority: 20, dep: '', mode: 'ok' });
+      submitSimJob({ id: fetch, priority: 10, dep: auth, mode: 'retry' });
+      submitSimJob({ id: agg, priority: 5, dep: fetch, mode: 'ok' });
+    }
+  </script>
+</body>
+</html>
