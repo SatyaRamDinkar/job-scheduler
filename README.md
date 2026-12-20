@@ -4,7 +4,7 @@
 [![Java](https://img.shields.io/badge/Java-17-orange?logo=openjdk)](https://openjdk.org/projects/jdk/17/)
 [![Maven](https://img.shields.io/badge/Maven-3.9%2B-blue?logo=apachemaven)](https://maven.apache.org/)
 [![Dependencies](https://img.shields.io/badge/Runtime%20Dependencies-JDK%20Only-brightgreen)](#)
-[![Tests](https://img.shields.io/badge/Tests-35%20Passing-success)](#testing--verification)
+[![Tests](https://img.shields.io/badge/Tests-36%20Passing-success)](#testing--verification)
 
 A high-throughput, priority-based, multithreaded job scheduler written in **pure Java 17** with **zero external runtime dependencies** (JUnit 5 for testing only). Designed around peer-reviewed concurrency research, it supports pluggable dispatch strategies, DAG dependency resolution with incremental cycle detection, timer-driven exponential-backoff retries with jitter, 5-field cron scheduling, cooperative cancellation, per-job timeouts, dead-letter queuing, and lock-free observability.
 
@@ -36,11 +36,11 @@ flowchart LR
 | Component | Implementation | Research Basis |
 | :--- | :--- | :--- |
 | **Incremental Cycle Detection** | `DependencyGraph.hasCycleFrom()` traverses only reachable nodes on `addJob()` instead of re-sorting the entire graph. | B. Haeupler et al. (2011) — *Incremental Cycle Detection, Topological Ordering, and Strong Component Maintenance* |
-| **Relaxed Priority Dispatch** | `MultiQueue<E>` shards `PriorityQueue`s with per-shard `ReentrantLock`s and power-of-two-choices polling to eliminate head-of-queue contention. | H. Rihani et al. (2014) — *MultiQueues: Simpler, Faster, and Better Relaxed Concurrent Priority Queues*; H. Sundell (2003) |
+| **Relaxed Priority Dispatch** | `MultiQueue<E>` shards `PriorityQueue`s with per-shard `ReentrantLock`s, power-of-two-choices polling, and thread-local stickiness to eliminate head-of-queue contention. | H. Rihani et al. (2014); M. Williams et al. (2021/2025) — *Engineering MultiQueues*; H. Sundell (2003) |
 | **Work-Stealing Execution** | `DispatchMode.WORK_STEALING` delegates to `ForkJoinPool` for CPU-bound DAG workloads. | U. A. Acar et al. (2013) — *Scheduling Parallel Programs by Work Stealing with Private Deques* |
 | **Timer-Driven Retries + Jitter** | Backoff delays are scheduled on `ScheduledExecutorService` so worker threads are never blocked by `Thread.sleep()`. | Jittered exponential backoff reduces retry thundering-herd contention |
 | **Starvation Prevention** | Optional priority aging (`Scheduler(poolSize, agingInterval)`) boosts long-waiting jobs' effective priority over time. | Prevents indefinite starvation of low-priority tasks under sustained load |
-| **Lock-Free Observability** | `SchedulerMetrics` uses `LongAdder` and `AtomicLong` for zero-lock counters and latency tracking. | Minimizes cache-line bouncing across concurrent worker threads |
+| **Lock-Free Observability** | `SchedulerMetrics` uses `LongAdder` and `AtomicLong` for zero-lock counters, average latency, and tail latency (`getMaxLatencyMillis()`). | R. Ray (2026) — *Self-stabilising QoS*; minimizes cache-line bouncing across workers |
 
 ---
 
@@ -82,7 +82,7 @@ try (Scheduler scheduler = new Scheduler(4, Duration.ofMillis(100), DispatchMode
 ## Build, Test & Run Local Demo
 
 ```bash
-# Run all 35 JUnit 5 tests (including 500-job concurrency stress test)
+# Run all 36 JUnit 5 tests (including 500-job concurrency stress test)
 mvn clean test
 
 # Compile and run the local console demo

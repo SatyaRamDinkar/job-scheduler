@@ -27,6 +27,22 @@ class SchedulerDispatchModesTest {
     }
 
     @Test
+    void multiQueueSupportsCustomStickinessAndValidatesArgs() {
+        assertThrows(IllegalArgumentException.class, () -> new MultiQueue<Integer>(1, 4));
+        assertThrows(IllegalArgumentException.class, () -> new MultiQueue<Integer>(4, 0));
+
+        MultiQueue<Integer> mq = new MultiQueue<>(4, 2);
+        mq.offer(15);
+        mq.offer(5);
+        mq.offer(25);
+        assertEquals(3, mq.size());
+        assertNotNull(mq.poll());
+        assertNotNull(mq.poll());
+        assertNotNull(mq.poll());
+        assertNull(mq.poll());
+    }
+
+    @Test
     void schedulerWithMultiQueueExecutesJobs() throws Exception {
         try (Scheduler scheduler = new Scheduler(4, null, DispatchMode.MULTI_QUEUE, true)) {
             List<Future<JobResult<Integer>>> futures = new ArrayList<>();
@@ -38,6 +54,7 @@ class SchedulerDispatchModesTest {
                 assertEquals(JobStatus.SUCCESS, f.get(2, TimeUnit.SECONDS).getStatus());
             }
             assertEquals(50, scheduler.getMetrics().getSucceededCount());
+            assertTrue(scheduler.getMetrics().getMaxLatencyMillis() >= 0.0);
         }
     }
 
