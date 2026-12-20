@@ -90,5 +90,11 @@ mvn compile
 java -cp target/classes com.ram.scheduler.Main
 ```
 
-### Interactive Website
-Open [docs/index.html](docs/index.html) in any browser (or enable **GitHub Pages** on `/docs`) to explore the interactive **Job Scheduler Simulator & Architecture Dashboard**.
+### Interactive Website (Localhost & GitHub Pages)
+Serve the interactive **Job Scheduler Simulator & Architecture Dashboard** locally and open [http://localhost:8000](http://localhost:8000):
+
+```bash
+python -m http.server 8000 --directory docs
+```
+
+Or enable **GitHub Pages** on `/docs` in your repository settings.
