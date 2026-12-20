@@ -16,6 +16,7 @@ public final class SchedulerMetrics {
     private final AtomicLong activeCount = new AtomicLong(0);
     private final LongAdder totalExecutionNanos = new LongAdder();
     private final LongAdder completedExecutions = new LongAdder();
+    private final AtomicLong maxExecutionNanos = new AtomicLong(0);
 
     void recordSubmitted() {
         submitted.increment();
@@ -29,6 +30,7 @@ public final class SchedulerMetrics {
         activeCount.decrementAndGet();
         totalExecutionNanos.add(durationNanos);
         completedExecutions.increment();
+        maxExecutionNanos.accumulateAndGet(durationNanos, Math::max);
     }
 
     void recordRetry() {
@@ -112,5 +114,14 @@ public final class SchedulerMetrics {
             return 0.0;
         }
         return (totalExecutionNanos.sum() / 1_000_000.0) / count;
+    }
+
+    /**
+     * Returns the maximum observed execution latency in milliseconds across completed job runs.
+     *
+     * @return max latency in milliseconds
+     */
+    public double getMaxLatencyMillis() {
+        return maxExecutionNanos.get() / 1_000_000.0;
     }
 }

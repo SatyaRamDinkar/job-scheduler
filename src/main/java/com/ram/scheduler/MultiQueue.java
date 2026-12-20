@@ -26,19 +26,36 @@ import java.util.concurrent.locks.ReentrantLock;
 public final class MultiQueue<E extends Comparable<? super E>> extends AbstractQueue<E> implements BlockingQueue<E> {
     private final List<PriorityQueue<E>> shards;
     private final List<ReentrantLock> locks;
+    private final int stickiness;
+    private final ThreadLocal<int[]> stickyState = ThreadLocal.withInitial(() -> new int[]{-1, 0});
     private final AtomicInteger totalSize = new AtomicInteger(0);
     private final ReentrantLock notEmptyLock = new ReentrantLock();
     private final Condition notEmpty = notEmptyLock.newCondition();
 
     /**
-     * Creates a {@code MultiQueue} with {@code numQueues} internal shards.
+     * Creates a {@code MultiQueue} with {@code numQueues} internal shards and default stickiness (4).
      *
      * @param numQueues number of internal priority queues (must be &gt;= 2)
      */
     public MultiQueue(int numQueues) {
+        this(numQueues, 4);
+    }
+
+    /**
+     * Creates a {@code MultiQueue} with {@code numQueues} internal shards and configurable
+     * thread-local stickiness (Williams et al., 2021/2025) to improve cache locality.
+     *
+     * @param numQueues  number of internal priority queues (must be &gt;= 2)
+     * @param stickiness consecutive polls from the same shard before re-sampling (must be &gt;= 1)
+     */
+    public MultiQueue(int numQueues, int stickiness) {
         if (numQueues < 2) {
             throw new IllegalArgumentException("numQueues must be >= 2");
         }
+        if (stickiness < 1) {
+            throw new IllegalArgumentException("stickiness must be >= 1");
+        }
+        this.stickiness = stickiness;
         this.shards = new ArrayList<>(numQueues);
         this.locks = new ArrayList<>(numQueues);
         for (int i = 0; i < numQueues; i++) {
@@ -68,6 +85,16 @@ public final class MultiQueue<E extends Comparable<? super E>> extends AbstractQ
         if (totalSize.get() == 0) {
             return null;
         }
+        int[] state = stickyState.get();
+        if (stickiness > 1 && state[0] >= 0 && state[1] > 0) {
+            E stickyResult = pollShard(state[0]);
+            if (stickyResult != null) {
+                state[1]--;
+                totalSize.decrementAndGet();
+                return stickyResult;
+            }
+        }
+
         int n = shards.size();
         int i = ThreadLocalRandom.current().nextInt(n);
         int j = ThreadLocalRandom.current().nextInt(n);
@@ -91,6 +118,8 @@ public final class MultiQueue<E extends Comparable<? super E>> extends AbstractQ
 
         E result = pollShard(chosen);
         if (result != null) {
+            state[0] = chosen;
+            state[1] = stickiness - 1;
             totalSize.decrementAndGet();
             return result;
         }
